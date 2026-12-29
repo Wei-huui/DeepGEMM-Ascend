@@ -8,7 +8,7 @@ namespace deep_gemm::experimental {
 struct QKVLoRAArgs {
     DG_GM_PTR(float8_e4m3_t) x; DG_GM_PTR(int16_t) x_sf; DG_GM_PTR(float8_e4m3_t) wa; DG_GM_PTR(int16_t) wa_sf;
     DG_GM_PTR(bfloat16_t) qkv; DG_GM_PTR(float8_e4m3_t) wb;
-    uint32_t shape_m, x_sf_stride; float eps_hi, eps_lo;
+    uint32_t shape_m, x_sf_stride; float eps_hi, eps_lo, qnorm_scale;
     DG_GM_PTR(float8_e4m3_t) qa; DG_GM_PTR(int16_t) qa_sf; DG_GM_PTR(int16_t) wb_sf;
     DG_GM_PTR(bfloat16_t) q; DG_GM_PTR(bfloat16_t) qw; DG_GM_PTR(bfloat16_t) kw;
     DG_GM_PTR(float) cos_sin; DG_GM_PTR(int32_t) positions; DG_GM_PTR(int32_t) slots; DG_GM_PTR(uint8_t) cache;
@@ -314,7 +314,7 @@ __simd_callee__ inline vector_float rstd_from_sum(vector_float sum, float eps_hi
 
 // Normalize and quantize Q/KV rows, supporting sliced Q K-block handoff
 template <bool kIsQ, uint32_t H_BEGIN = 0, uint32_t BLOCK_H = TransformLayout<kIsQ>::kLatentDim - H_BEGIN>
-__simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_lo) {
+__simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_lo, float qnorm_scale) {
     using Layout = TransformLayout<kIsQ>;
     auto input = reinterpret_cast<__ubuf__ bfloat16_t*>(Layout::kInput.addr);
     auto weight = reinterpret_cast<__ubuf__ bfloat16_t*>(Layout::kNormWeight.addr);
@@ -338,7 +338,7 @@ __simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_
         asc_loadalign(sums, rms_scale);
         auto scales = rstd_from_sum<Layout::kLatentDim>(sums, eps_hi, eps_lo);
         if constexpr (kIsQ)
-            asc_mul_scalar(scales, scales, 2.0f, mask);
+            asc_mul_scalar(scales, scales, qnorm_scale, mask);
         vector_int32_t lane;
         vector_uint32_t index;
         asc_arange(lane, int32_t(0));
@@ -703,7 +703,8 @@ __aicore__ __forceinline__ void q_projection(
     __gm__ bfloat16_t* q, uint32_t shape_m,
     __gm__ bfloat16_t* qkv, __gm__ bfloat16_t* qw, __gm__ bfloat16_t* kw,
     __gm__ float* cos_sin, __gm__ int32_t* positions, __gm__ int32_t* slots, __gm__ uint8_t* cache,
-    uint32_t num_slots, uint32_t cache_block_size, uint32_t cache_page_stride_bytes, float eps_hi, float eps_lo
+    uint32_t num_slots, uint32_t cache_block_size, uint32_t cache_page_stride_bytes, float eps_hi, float eps_lo,
+    float qnorm_scale
 ) {
     static_assert(kSingleMBlock or BLOCK_M == 256);
     const gm_ptr<float8_e4m3_t, Major::K> gm_a(shape_m, reinterpret_cast<uintptr_t>(qa));
@@ -934,14 +935,14 @@ __aicore__ __forceinline__ void q_projection(
                                              reinterpret_cast<__ubuf__ int16_t*>(Layout::kSF.ptr() + kNumRows * sf_begin), 1,
                                              num_rows * slice_sf_k * sizeof(int16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
                     };
-                    vf_transform<true, 0, BLOCK_K>(num_rows, eps_hi, eps_lo);
+                    vf_transform<true, 0, BLOCK_K>(num_rows, eps_hi, eps_lo, qnorm_scale);
                     store_q_slice(0, BLOCK_K);
                     if (row_base == first_row)
                         set_intra_block(PIPE_MTE3, subblock_idx, kQFirstReadyEvent);
-                    vf_transform<true, BLOCK_K>(num_rows, eps_hi, eps_lo);
+                    vf_transform<true, BLOCK_K>(num_rows, eps_hi, eps_lo, qnorm_scale);
                     store_q_slice(BLOCK_K, kQLoraDim - BLOCK_K);
                 } else {
-                    vf_transform<false>(num_rows, eps_hi, eps_lo);
+                    vf_transform<false>(num_rows, eps_hi, eps_lo, qnorm_scale);
                     notify<PIPE_V, PIPE_MTE3>(kTransformDone);
                     wait<PIPE_V, PIPE_MTE3>(kTransformDone);
                     for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
@@ -972,7 +973,7 @@ __aicore__ __forceinline__ void q_projection(
 template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock>
 __global__ __mix__(1, 2) void v41f_qkv_lora_kernel(QKVLoRAArgs) {
     asc_init();
-    const auto& [x, x_sf, wa, wa_sf, qkv, wb, shape_m, x_sf_stride, eps_hi, eps_lo,
+    const auto& [x, x_sf, wa, wa_sf, qkv, wb, shape_m, x_sf_stride, eps_hi, eps_lo, qnorm_scale,
                  qa, qa_sf, wb_sf, q, qw, kw, cos_sin, positions, slots, cache,
                  num_slots, cache_block_size, cache_page_stride_bytes] = get_replicated_args<QKVLoRAArgs>();
 
@@ -982,7 +983,7 @@ __global__ __mix__(1, 2) void v41f_qkv_lora_kernel(QKVLoRAArgs) {
     // Normalize Q/KV, update the cache and run Q up projection
     q_projection<SHAPE_N, BLOCK_M, kSingleMBlock>(
         qa, wb, qa_sf, wb_sf, q, shape_m, qkv, qw, kw, cos_sin, positions, slots, cache,
-        num_slots, cache_block_size, cache_page_stride_bytes, eps_hi, eps_lo);
+        num_slots, cache_block_size, cache_page_stride_bytes, eps_hi, eps_lo, qnorm_scale);
 }
 
 } // namespace deep_gemm::experimental

@@ -99,6 +99,7 @@ def make_qkv_case(m: int, n: int, device: str = 'npu') -> dict:
         q=torch.empty((m, n), dtype=torch.bfloat16, device=device),
         cache=torch.empty((num_pages, 128, 1, 528), dtype=torch.uint8, device=device),
         eps=1e-6,
+        qnorm_scale=2.0,
     )
 
 
@@ -155,7 +156,7 @@ def qkv_reference(case: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         rstd = torch.rsqrt(values.double().square().mean(-1, keepdim=True) + case['eps']).float()
         return (values.float() * rstd * (weight.cpu().float() * out_scale)).bfloat16()
 
-    qa, qa_sf = quantize_mx_fp8(rms_norm(qkv[:, :1280], case['q_norm_weight'], out_scale=2.0))
+    qa, qa_sf = quantize_mx_fp8(rms_norm(qkv[:, :1280], case['q_norm_weight'], out_scale=case['qnorm_scale']))
     sf = torch.empty((20, m), dtype=torch.int16, device=device).mT
     sf.copy_(qa_sf)
     q = torch.empty((m, n), dtype=torch.bfloat16, device=device)
