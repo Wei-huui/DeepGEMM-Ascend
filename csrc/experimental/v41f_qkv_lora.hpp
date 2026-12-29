@@ -13,7 +13,7 @@ static void v41f_qkv_lora(
     const std::pair<torch::Tensor, torch::Tensor>& q_b_weight,
     const torch::Tensor& q_norm_weight, const torch::Tensor& kv_norm_weight,
     const torch::Tensor& positions, const torch::Tensor& cos_sin, const torch::Tensor& slots,
-    const torch::Tensor& q, const torch::Tensor& cache, double eps
+    const torch::Tensor& q, const torch::Tensor& cache, double eps, double qnorm_scale
 ) {
     // Validate device placement and problem dimensions
     constexpr uint32_t kHidden = 5120, kQLoraDim = 1280, kKVLatentDim = 512, kRopeDim = 64, kQKVDim = kQLoraDim + kKVLatentDim;
@@ -79,6 +79,7 @@ static void __instantiate() {{
         .qkv = qkv.data_ptr(), .wb = q_b_weight.first.data_ptr(),
         .shape_m = uint32_t(m), .x_sf_stride = uint32_t(x.second.stride(1)),
         .eps_hi = float(eps), .eps_lo = float(eps - double(float(eps))),
+        .qnorm_scale = float(qnorm_scale),
         .qa = qa.data_ptr(), .qa_sf = qa_sf.data_ptr(), .wb_sf = q_b_weight.second.data_ptr(),
         .q = q.data_ptr(), .qw = q_norm_weight.data_ptr(), .kw = kv_norm_weight.data_ptr(),
         .cos_sin = cos_sin.data_ptr(), .positions = positions.data_ptr(),
